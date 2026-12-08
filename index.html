@@ -52,6 +52,15 @@
     let smoothedCorners = null;
     let lastFrameTime = performance.now();
 
+    const SWIPE_COLORS = ['#4ade80', '#ff6ec7', '#fde047'];
+    const SWIPE_WINDOW_MS = 300;
+    const SWIPE_DX_THRESHOLD = 0.12;
+    const SWIPE_COOLDOWN_MS = 600;
+    const SWIPE_DURATION_MS = 1000;
+    const handSwipeState = new Map();
+    const floatingWords = [];
+    let swipeColorIndex = 0;
+
     const hands = new Hands({
       locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
     });
@@ -65,7 +74,135 @@
 
     hands.onResults((results) => {
       latestLandmarks = results.multiHandLandmarks || [];
+      detectSwipes(performance.now());
     });
+
+    function detectSwipes(now) {
+      for (let i = 0; i < latestLandmarks.length; i++) {
+        const lms = latestLandmarks[i];
+        let state = handSwipeState.get(i);
+        if (!state) {
+          state = { history: [], lastSwipeTime: -Infinity, lastDx: 0 };
+          handSwipeState.set(i, state);
+        }
+
+        const palm = lms[9];
+        const mirroredX = 1 - palm.x;
+        state.history.push({ x: mirroredX, y: palm.y, time: now });
+
+        while (state.history.length > 0 && now - state.history[0].time > SWIPE_WINDOW_MS) {
+          state.history.shift();
+        }
+
+        if (state.history.length < 2) {
+          state.lastDx = 0;
+          continue;
+        }
+
+        const oldest = state.history[0];
+        const newest = state.history[state.history.length - 1];
+        const dx = newest.x - oldest.x;
+        const dy = newest.y - oldest.y;
+        state.lastDx = dx;
+
+        if (now - state.lastSwipeTime < SWIPE_COOLDOWN_MS) {
+          continue;
+        }
+
+        if (Math.abs(dx) > SWIPE_DX_THRESHOLD && Math.abs(dx) > Math.abs(dy)) {
+          state.lastSwipeTime = now;
+          state.history.length = 0;
+
+          const color = SWIPE_COLORS[swipeColorIndex];
+          swipeColorIndex = (swipeColorIndex + 1) % SWIPE_COLORS.length;
+
+          floatingWords.push({
+            normX: mirroredX,
+            normY: palm.y,
+            createdAt: now,
+            color
+          });
+        }
+      }
+
+      for (const [index, state] of handSwipeState.entries()) {
+        if (index >= latestLandmarks.length && now - state.lastSwipeTime > SWIPE_COOLDOWN_MS) {
+          state.history.length = 0;
+          state.lastDx = 0;
+        }
+      }
+    }
+
+    function drawSwipeDebug() {
+      const dpr = window.devicePixelRatio || 1;
+      const padding = 16 * dpr;
+      const lineHeight = 22 * dpr;
+      const lines = latestLandmarks.length
+        ? latestLandmarks.map((_, i) => {
+            const dx = handSwipeState.get(i)?.lastDx ?? 0;
+            const sign = dx >= 0 ? '+' : '';
+            return `Hand ${i} dx: ${sign}${dx.toFixed(3)}`;
+          })
+        : ['No hands detected'];
+
+      ctx.save();
+      ctx.font = `600 ${Math.round(14 * dpr)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      ctx.lineJoin = 'round';
+      ctx.lineWidth = 3.5 * dpr;
+
+      lines.forEach((text, i) => {
+        const x = padding;
+        const y = padding + i * lineHeight;
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.8)';
+        ctx.strokeText(text, x, y);
+        ctx.fillStyle = '#ffffff';
+        ctx.fillText(text, x, y);
+      });
+
+      ctx.restore();
+    }
+
+    function drawFloatingWords(drawX, drawY, drawW, drawH, now) {
+      if (!floatingWords.length) return;
+
+      const dpr = window.devicePixelRatio || 1;
+      const driftDistance = 95 * dpr;
+
+      ctx.save();
+      ctx.font = `900 ${Math.round(44 * dpr)}px system-ui, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.lineJoin = 'round';
+
+      for (let i = floatingWords.length - 1; i >= 0; i--) {
+        const word = floatingWords[i];
+        const elapsed = now - word.createdAt;
+        if (elapsed >= SWIPE_DURATION_MS) {
+          floatingWords.splice(i, 1);
+          continue;
+        }
+
+        const progress = elapsed / SWIPE_DURATION_MS;
+        const alpha = 1 - progress;
+        const x = drawX + word.normX * drawW;
+        const y = drawY + word.normY * drawH - 20 * dpr - progress * driftDistance;
+
+        ctx.globalAlpha = alpha;
+        ctx.shadowColor = word.color;
+        ctx.shadowBlur = 14 * dpr;
+        ctx.lineWidth = 8 * dpr;
+        ctx.strokeStyle = word.color;
+        ctx.strokeText('Huss', x, y);
+
+        ctx.shadowBlur = 0;
+        ctx.fillStyle = '#ffffff';
+        ctx.fillText('Huss', x, y);
+      }
+
+      ctx.restore();
+    }
 
     function resizeCanvas() {
       const dpr = window.devicePixelRatio || 1;
@@ -232,6 +369,8 @@
 
         updateAndDrawGlassQuad(cw, ch, drawX, drawY, drawW, drawH, dt);
         drawHandLandmarks(drawX, drawY, drawW, drawH);
+        drawFloatingWords(drawX, drawY, drawW, drawH, now);
+        drawSwipeDebug();
 
         if (!isProcessing && video.currentTime !== lastVideoTime) {
           isProcessing = true;

@@ -55,12 +55,34 @@
     const SWIPE_COLORS = ['#4ade80', '#ff6ec7', '#fde047'];
     const SWIPE_WINDOW_MS = 400;
     const SWIPE_RANGE_THRESHOLD = 0.09;
+    const SWIPE_ANGLE_THRESHOLD_DEG = 35;
     const SWIPE_COOLDOWN_MS = 600;
     const SWIPE_DISAPPEAR_GRACE_MS = 300;
     const SWIPE_DURATION_MS = 1000;
     const handSwipeState = new Map();
     const floatingWords = [];
     let swipeColorIndex = 0;
+    let lastGlobalSwipeTime = -Infinity;
+    let lastDetectorFired = 'none';
+
+    const MOTION_WIDTH = 64;
+    const MOTION_HEIGHT = 36;
+    const MOTION_BRIGHTNESS_THRESHOLD = 30;
+    const MOTION_MIN_FRACTION = 0.015;
+    const MOTION_MAX_FRACTION = 0.40;
+    const MOTION_WINDOW_MS = 350;
+    const MOTION_DX_THRESHOLD = 0.18;
+
+    const motionCanvas = document.createElement('canvas');
+    motionCanvas.width = MOTION_WIDTH;
+    motionCanvas.height = MOTION_HEIGHT;
+    const motionCtx = motionCanvas.getContext('2d', { willReadFrequently: true });
+    const prevMotionLuma = new Uint8Array(MOTION_WIDTH * MOTION_HEIGHT);
+    let hasPrevMotionFrame = false;
+    let lastMotionVideoTime = -1;
+    const motionHistory = [];
+    let lastMotionAmount = 0;
+    let lastMotionDx = 0;
 
     const hands = new Hands({
       locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
@@ -69,8 +91,8 @@
     hands.setOptions({
       maxNumHands: 2,
       modelComplexity: 1,
-      minDetectionConfidence: 0.4,
-      minTrackingConfidence: 0.4
+      minDetectionConfidence: 0.3,
+      minTrackingConfidence: 0.3
     });
 
     hands.onResults((results) => {
@@ -90,6 +112,127 @@
       });
     }
 
+    function normalizeAngleDeltaDeg(delta) {
+      return ((delta + 180) % 360 + 360) % 360 - 180;
+    }
+
+    function getHandTrackPoint(lms) {
+      let sumX = 0;
+      let sumY = 0;
+      for (const lm of lms) {
+        sumX += 1 - lm.x;
+        sumY += lm.y;
+      }
+      const centroidX = sumX / lms.length;
+      const centroidY = sumY / lms.length;
+      const wristX = 1 - lms[0].x;
+      const wristY = lms[0].y;
+      return {
+        x: (centroidX + wristX) / 2,
+        y: (centroidY + wristY) / 2,
+        wristX,
+        wristY
+      };
+    }
+
+    function detectMotionSwipe(now) {
+      if (video.currentTime === lastMotionVideoTime) return;
+      lastMotionVideoTime = video.currentTime;
+
+      motionCtx.save();
+      motionCtx.translate(MOTION_WIDTH, 0);
+      motionCtx.scale(-1, 1);
+      motionCtx.drawImage(video, 0, 0, MOTION_WIDTH, MOTION_HEIGHT);
+      motionCtx.restore();
+
+      const data = motionCtx.getImageData(0, 0, MOTION_WIDTH, MOTION_HEIGHT).data;
+      const totalPixels = MOTION_WIDTH * MOTION_HEIGHT;
+
+      if (!hasPrevMotionFrame) {
+        for (let idx = 0; idx < totalPixels; idx++) {
+          const p = idx * 4;
+          prevMotionLuma[idx] = Math.round(0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2]);
+        }
+        hasPrevMotionFrame = true;
+        return;
+      }
+
+      let movingCount = 0;
+      let sumX = 0;
+      let sumY = 0;
+
+      for (let idx = 0; idx < totalPixels; idx++) {
+        const p = idx * 4;
+        const luma = Math.round(0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2]);
+        if (Math.abs(luma - prevMotionLuma[idx]) > MOTION_BRIGHTNESS_THRESHOLD) {
+          movingCount++;
+          const px = idx % MOTION_WIDTH;
+          const py = (idx - px) / MOTION_WIDTH;
+          sumX += (px + 0.5) / MOTION_WIDTH;
+          sumY += (py + 0.5) / MOTION_HEIGHT;
+        }
+        prevMotionLuma[idx] = luma;
+      }
+
+      const motionAmount = movingCount / totalPixels;
+      lastMotionAmount = motionAmount;
+
+      while (motionHistory.length > 0 && now - motionHistory[0].time > MOTION_WINDOW_MS) {
+        motionHistory.shift();
+      }
+
+      if (motionAmount < MOTION_MIN_FRACTION || motionAmount > MOTION_MAX_FRACTION) {
+        if (motionHistory.length < 2) lastMotionDx = 0;
+        return;
+      }
+
+      const centroidX = sumX / movingCount;
+      const centroidY = sumY / movingCount;
+      motionHistory.push({ x: centroidX, y: centroidY, time: now });
+
+      while (motionHistory.length > 0 && now - motionHistory[0].time > MOTION_WINDOW_MS) {
+        motionHistory.shift();
+      }
+
+      if (motionHistory.length < 2) {
+        lastMotionDx = 0;
+        return;
+      }
+
+      const first = motionHistory[0];
+      const last = motionHistory[motionHistory.length - 1];
+      const dx = last.x - first.x;
+      const dy = last.y - first.y;
+      lastMotionDx = dx;
+
+      if (now - lastGlobalSwipeTime < SWIPE_COOLDOWN_MS) {
+        return;
+      }
+
+      if (Math.abs(dx) > MOTION_DX_THRESHOLD && Math.abs(dx) > Math.abs(dy)) {
+        lastGlobalSwipeTime = now;
+        lastDetectorFired = 'motion';
+        motionHistory.length = 0;
+
+        let spawnX = centroidX;
+        let spawnY = centroidY;
+        if (latestLandmarks.length > 0) {
+          let bestDistSq = Infinity;
+          for (const lms of latestLandmarks) {
+            const pt = getHandTrackPoint(lms);
+            const distSq = (pt.x - centroidX) ** 2 + (pt.y - centroidY) ** 2;
+            if (distSq < bestDistSq) {
+              bestDistSq = distSq;
+              spawnX = pt.x;
+              spawnY = pt.y;
+            }
+          }
+        }
+
+        spawnFloatingWord(spawnX, spawnY, now);
+      }
+    }
+
     function detectSwipes(now) {
       for (let i = 0; i < latestLandmarks.length; i++) {
         const lms = latestLandmarks[i];
@@ -101,13 +244,28 @@
             lastSeenTime: -Infinity,
             lastSeenX: null,
             wasMissing: false,
-            lastDx: 0
+            lastDx: 0,
+            lastAngleChange: 0
           };
           handSwipeState.set(i, state);
         }
 
-        const palm = lms[9];
-        const mirroredX = 1 - palm.x;
+        let sumX = 0;
+        let sumY = 0;
+        for (const lm of lms) {
+          sumX += 1 - lm.x;
+          sumY += lm.y;
+        }
+        const centroidX = sumX / lms.length;
+        const centroidY = sumY / lms.length;
+        const wristX = 1 - lms[0].x;
+        const wristY = lms[0].y;
+        const trackX = (centroidX + wristX) / 2;
+        const trackY = (centroidY + wristY) / 2;
+
+        const middleTipX = 1 - lms[12].x;
+        const middleTipY = lms[12].y;
+        const rawAngleDeg = Math.atan2(middleTipY - wristY, middleTipX - wristX) * (180 / Math.PI);
 
         const reappearedWithinGrace =
           state.wasMissing &&
@@ -115,54 +273,75 @@
           now - state.lastSeenTime <= SWIPE_DISAPPEAR_GRACE_MS;
         const onOppositeSide =
           reappearedWithinGrace &&
-          ((state.lastSeenX < 0.5 && mirroredX > 0.5) ||
-            (state.lastSeenX > 0.5 && mirroredX < 0.5));
+          ((state.lastSeenX < 0.5 && trackX > 0.5) ||
+            (state.lastSeenX > 0.5 && trackX < 0.5));
 
         state.wasMissing = false;
         state.lastSeenTime = now;
-        state.lastSeenX = mirroredX;
+        state.lastSeenX = trackX;
 
-        state.history.push({ x: mirroredX, y: palm.y, time: now });
+        let unwrappedAngle = rawAngleDeg;
+        if (state.history.length > 0) {
+          const prevAngle = state.history[state.history.length - 1].angle;
+          unwrappedAngle = prevAngle + normalizeAngleDeltaDeg(rawAngleDeg - prevAngle);
+        }
+
+        state.history.push({ x: trackX, y: trackY, angle: unwrappedAngle, time: now });
 
         while (state.history.length > 0 && now - state.history[0].time > SWIPE_WINDOW_MS) {
           state.history.shift();
         }
 
         let rangeSwipe = false;
+        let angleSwipe = false;
         if (state.history.length >= 2) {
           let minX = Infinity;
           let maxX = -Infinity;
           let minY = Infinity;
           let maxY = -Infinity;
+          let minAngle = Infinity;
+          let maxAngle = -Infinity;
 
           for (const sample of state.history) {
             if (sample.x < minX) minX = sample.x;
             if (sample.x > maxX) maxX = sample.x;
             if (sample.y < minY) minY = sample.y;
             if (sample.y > maxY) maxY = sample.y;
+            if (sample.angle < minAngle) minAngle = sample.angle;
+            if (sample.angle > maxAngle) maxAngle = sample.angle;
           }
 
           const rangeX = maxX - minX;
           const rangeY = maxY - minY;
+          const angleRange = maxAngle - minAngle;
           const first = state.history[0];
           const last = state.history[state.history.length - 1];
           const dir = last.x >= first.x ? 1 : -1;
+          const angleDir = last.angle >= first.angle ? 1 : -1;
+
           state.lastDx = rangeX * dir;
+          state.lastAngleChange = angleRange * angleDir;
 
           if (rangeX > SWIPE_RANGE_THRESHOLD && rangeX >= rangeY * 1.3) {
             rangeSwipe = true;
           }
+          if (angleRange > SWIPE_ANGLE_THRESHOLD_DEG) {
+            angleSwipe = true;
+          }
         } else {
           state.lastDx = 0;
+          state.lastAngleChange = 0;
         }
 
-        if (now - state.lastSwipeTime < SWIPE_COOLDOWN_MS) {
+        if (now - state.lastSwipeTime < SWIPE_COOLDOWN_MS || now - lastGlobalSwipeTime < SWIPE_COOLDOWN_MS) {
           continue;
         }
 
-        if (rangeSwipe || onOppositeSide) {
+        if (rangeSwipe || angleSwipe || onOppositeSide) {
           state.lastSwipeTime = now;
-          spawnFloatingWord(mirroredX, palm.y, now);
+          lastGlobalSwipeTime = now;
+          lastDetectorFired = 'landmark';
+          spawnFloatingWord(trackX, trackY, now);
         }
       }
 
@@ -172,6 +351,7 @@
           if (now - state.lastSeenTime >= SWIPE_DISAPPEAR_GRACE_MS) {
             state.history.length = 0;
             state.lastDx = 0;
+            state.lastAngleChange = 0;
             state.lastSeenX = null;
           }
         }
@@ -186,11 +366,18 @@
         ? latestLandmarks.map((_, i) => {
             const state = handSwipeState.get(i);
             const dx = state?.lastDx ?? 0;
+            const dAngle = state?.lastAngleChange ?? 0;
             const samples = state?.history.length ?? 0;
             const sign = dx >= 0 ? '+' : '';
-            return `Hand ${i} dx: ${sign}${dx.toFixed(3)} (${samples} samples)`;
+            const angleSign = dAngle >= 0 ? '+' : '';
+            return `Hand ${i} dx: ${sign}${dx.toFixed(3)} | dAngle: ${angleSign}${dAngle.toFixed(1)}° (${samples} samples)`;
           })
         : ['No hands detected'];
+
+      const motionSign = lastMotionDx >= 0 ? '+' : '';
+      lines.push(
+        `Motion: ${(lastMotionAmount * 100).toFixed(1)}% | dx: ${motionSign}${lastMotionDx.toFixed(3)} | last: ${lastDetectorFired}`
+      );
 
       ctx.save();
       ctx.font = `600 ${Math.round(14 * dpr)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
@@ -414,6 +601,7 @@
         ctx.drawImage(video, drawX, drawY, drawW, drawH);
         ctx.restore();
 
+        detectMotionSwipe(now);
         updateAndDrawGlassQuad(cw, ch, drawX, drawY, drawW, drawH, dt);
         drawHandLandmarks(drawX, drawY, drawW, drawH);
         drawFloatingWords(drawX, drawY, drawW, drawH, now);

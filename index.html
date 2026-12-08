@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Webcam Canvas</title>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
   <style>
     *, *::before, *::after {
       box-sizing: border-box;
@@ -36,6 +37,33 @@
     video.playsInline = true;
     video.muted = true;
     video.autoplay = true;
+
+    const FINGERTIP_LABELS = {
+      4: 'Thumb',
+      8: 'Index',
+      12: 'Middle',
+      16: 'Ring',
+      20: 'Pinky'
+    };
+
+    let latestLandmarks = [];
+    let isProcessing = false;
+    let lastVideoTime = -1;
+
+    const hands = new Hands({
+      locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+    });
+
+    hands.setOptions({
+      maxNumHands: 2,
+      modelComplexity: 1,
+      minDetectionConfidence: 0.5,
+      minTrackingConfidence: 0.5
+    });
+
+    hands.onResults((results) => {
+      latestLandmarks = results.multiHandLandmarks || [];
+    });
 
     function resizeCanvas() {
       const dpr = window.devicePixelRatio || 1;
@@ -74,9 +102,61 @@
         ctx.scale(-1, 1);
         ctx.drawImage(video, drawX, drawY, drawW, drawH);
         ctx.restore();
+
+        drawHandLandmarks(drawX, drawY, drawW, drawH);
+
+        if (!isProcessing && video.currentTime !== lastVideoTime) {
+          isProcessing = true;
+          lastVideoTime = video.currentTime;
+          hands.send({ image: video })
+            .catch((err) => console.error('MediaPipe Hands error:', err))
+            .finally(() => {
+              isProcessing = false;
+            });
+        }
       }
 
       requestAnimationFrame(render);
+    }
+
+    function drawHandLandmarks(drawX, drawY, drawW, drawH) {
+      if (!latestLandmarks.length) return;
+
+      const dpr = window.devicePixelRatio || 1;
+      const dotRadius = 3.5 * dpr;
+      const labelOffset = 8 * dpr;
+
+      ctx.save();
+      ctx.font = `600 ${Math.round(10 * dpr)}px system-ui, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'bottom';
+
+      for (const landmarks of latestLandmarks) {
+        for (let i = 0; i < landmarks.length; i++) {
+          const lm = landmarks[i];
+          const x = drawX + (1 - lm.x) * drawW;
+          const y = drawY + lm.y * drawH;
+
+          ctx.beginPath();
+          ctx.arc(x, y, dotRadius, 0, Math.PI * 2);
+          ctx.fillStyle = '#00e5ff';
+          ctx.fill();
+          ctx.lineWidth = 1.2 * dpr;
+          ctx.strokeStyle = 'rgba(0, 0, 0, 0.75)';
+          ctx.stroke();
+
+          const label = FINGERTIP_LABELS[i];
+          if (label) {
+            ctx.lineWidth = 2.5 * dpr;
+            ctx.strokeStyle = 'rgba(0, 0, 0, 0.8)';
+            ctx.strokeText(label, x, y - labelOffset);
+            ctx.fillStyle = '#ffffff';
+            ctx.fillText(label, x, y - labelOffset);
+          }
+        }
+      }
+
+      ctx.restore();
     }
 
     async function initCamera() {

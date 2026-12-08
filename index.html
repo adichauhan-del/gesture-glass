@@ -24,10 +24,51 @@
       width: 100vw;
       height: 100dvh;
     }
+
+    #enable-sound-btn {
+      position: fixed;
+      top: 16px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 10;
+      padding: 10px 18px;
+      border: 1px solid rgba(255, 255, 255, 0.35);
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.8);
+      color: #fff;
+      font: 600 14px/1 system-ui, sans-serif;
+      cursor: pointer;
+      backdrop-filter: blur(8px);
+    }
+
+    #enable-sound-btn[hidden] {
+      display: none;
+    }
+
+    #mute-btn {
+      position: fixed;
+      top: 16px;
+      right: 16px;
+      z-index: 10;
+      width: 40px;
+      height: 40px;
+      border: 1px solid rgba(255, 255, 255, 0.3);
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.75);
+      color: #fff;
+      font-size: 18px;
+      line-height: 1;
+      display: grid;
+      place-items: center;
+      cursor: pointer;
+      backdrop-filter: blur(8px);
+    }
   </style>
 </head>
 <body>
   <canvas id="canvas"></canvas>
+  <button id="enable-sound-btn" type="button">Click to enable sound</button>
+  <button id="mute-btn" type="button" aria-label="Toggle mute" title="Mute / Unmute (M)">🔊</button>
 
   <script>
     const canvas = document.getElementById('canvas');
@@ -64,6 +105,169 @@
     let swipeColorIndex = 0;
     let lastGlobalSwipeTime = -Infinity;
     let lastDetectorFired = 'none';
+    let audioCtx = null;
+    let isMuted = false;
+    let hussAudioBuffer = null;
+    let hussAudioLoadStarted = false;
+
+    const enableSoundBtn = document.getElementById('enable-sound-btn');
+    const muteBtn = document.getElementById('mute-btn');
+
+    function updateAudioUI() {
+      if (audioCtx && audioCtx.state === 'running') {
+        enableSoundBtn.hidden = true;
+      } else {
+        enableSoundBtn.hidden = false;
+      }
+      muteBtn.textContent = isMuted ? '🔇' : '🔊';
+      muteBtn.setAttribute('aria-pressed', String(isMuted));
+    }
+
+    async function loadHussClip(ctxAudio) {
+      if (hussAudioLoadStarted || !ctxAudio) return;
+      hussAudioLoadStarted = true;
+      try {
+        const res = await fetch('/huss.mp3');
+        const contentType = res.headers.get('content-type') || '';
+        if (!res.ok || contentType.includes('text/html')) return;
+        const buffer = await res.arrayBuffer();
+        hussAudioBuffer = await ctxAudio.decodeAudioData(buffer);
+      } catch {
+        // Fallback to synthesized whoosh when public/huss.mp3 is absent
+      }
+    }
+
+    function getAudioContext() {
+      if (!audioCtx) {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (AudioCtx) {
+          audioCtx = new AudioCtx();
+          audioCtx.addEventListener('statechange', updateAudioUI);
+        }
+      }
+      if (audioCtx && audioCtx.state === 'suspended') {
+        audioCtx.resume().then(updateAudioUI).catch(() => {});
+      }
+      if (audioCtx) {
+        loadHussClip(audioCtx);
+      }
+      updateAudioUI();
+      return audioCtx;
+    }
+
+    function playTestBeep(ctxAudio) {
+      if (!ctxAudio || isMuted) return;
+      const now = ctxAudio.currentTime;
+      const osc = ctxAudio.createOscillator();
+      const gain = ctxAudio.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(440, now);
+      gain.gain.setValueAtTime(0.3, now);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.2);
+      osc.connect(gain);
+      gain.connect(ctxAudio.destination);
+      osc.start(now);
+      osc.stop(now + 0.2);
+    }
+
+    enableSoundBtn.addEventListener('click', async () => {
+      const ctxAudio = getAudioContext();
+      if (!ctxAudio) return;
+      if (ctxAudio.state === 'suspended') {
+        await ctxAudio.resume().catch(() => {});
+      }
+      updateAudioUI();
+      playTestBeep(ctxAudio);
+    });
+
+    function toggleMute() {
+      isMuted = !isMuted;
+      updateAudioUI();
+    }
+
+    muteBtn.addEventListener('click', () => {
+      getAudioContext();
+      toggleMute();
+    });
+
+    window.addEventListener('keydown', (e) => {
+      getAudioContext();
+      if (e.key === 'm' || e.key === 'M') {
+        toggleMute();
+      }
+    }, { passive: true });
+
+    window.addEventListener('pointerdown', getAudioContext, { passive: true });
+
+    function playWhooshSound() {
+      const ctxAudio = getAudioContext();
+      const stateLabel = ctxAudio ? ctxAudio.state : 'uninitialized';
+      console.log(`playWhooshSound() called | AudioContext state: ${stateLabel} | muted: ${isMuted}`);
+
+      if (!ctxAudio || ctxAudio.state !== 'running' || isMuted) return;
+
+      const now = ctxAudio.currentTime;
+      const masterGain = ctxAudio.createGain();
+      masterGain.gain.setValueAtTime(0.8, now);
+      masterGain.connect(ctxAudio.destination);
+
+      if (hussAudioBuffer) {
+        const src = ctxAudio.createBufferSource();
+        src.buffer = hussAudioBuffer;
+        src.connect(masterGain);
+        src.start(now);
+        return;
+      }
+
+      const duration = 0.5;
+
+      // Airy noise sweep
+      const bufferSize = Math.floor(ctxAudio.sampleRate * duration);
+      const noiseBuffer = ctxAudio.createBuffer(1, bufferSize, ctxAudio.sampleRate);
+      const data = noiseBuffer.getChannelData(0);
+      for (let i = 0; i < bufferSize; i++) {
+        data[i] = Math.random() * 2 - 1;
+      }
+
+      const noise = ctxAudio.createBufferSource();
+      noise.buffer = noiseBuffer;
+
+      const filter = ctxAudio.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.Q.setValueAtTime(1.5, now);
+      filter.frequency.setValueAtTime(260, now);
+      filter.frequency.exponentialRampToValueAtTime(2400, now + 0.16);
+      filter.frequency.exponentialRampToValueAtTime(340, now + duration);
+
+      const noiseGain = ctxAudio.createGain();
+      noiseGain.gain.setValueAtTime(0.001, now);
+      noiseGain.gain.linearRampToValueAtTime(0.9, now + 0.08);
+      noiseGain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+
+      noise.connect(filter);
+      filter.connect(noiseGain);
+      noiseGain.connect(masterGain);
+
+      noise.start(now);
+      noise.stop(now + duration);
+
+      // Low thump layer
+      const osc = ctxAudio.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(160, now);
+      osc.frequency.exponentialRampToValueAtTime(48, now + 0.25);
+
+      const oscGain = ctxAudio.createGain();
+      oscGain.gain.setValueAtTime(0.001, now);
+      oscGain.gain.linearRampToValueAtTime(0.6, now + 0.025);
+      oscGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.25);
+
+      osc.connect(oscGain);
+      oscGain.connect(masterGain);
+
+      osc.start(now);
+      osc.stop(now + 0.26);
+    }
 
     const MOTION_WIDTH = 64;
     const MOTION_HEIGHT = 36;
@@ -110,6 +314,8 @@
         createdAt: now,
         color
       });
+
+      playWhooshSound();
     }
 
     function normalizeAngleDeltaDeg(delta) {
@@ -377,6 +583,9 @@
       const motionSign = lastMotionDx >= 0 ? '+' : '';
       lines.push(
         `Motion: ${(lastMotionAmount * 100).toFixed(1)}% | dx: ${motionSign}${lastMotionDx.toFixed(3)} | last: ${lastDetectorFired}`
+      );
+      lines.push(
+        `AudioContext: ${audioCtx ? audioCtx.state : 'suspended'}${isMuted ? ' (muted)' : ''}`
       );
 
       ctx.save();

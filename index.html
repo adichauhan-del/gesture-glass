@@ -71,14 +71,19 @@
   <button id="mute-btn" type="button" aria-label="Toggle mute" title="Mute / Unmute (M)">🔊</button>
 
   <script>
+    // =========================================================================
+    // 1. Canvas & Hidden Video Setup
+    // =========================================================================
     const canvas = document.getElementById('canvas');
     const ctx = canvas.getContext('2d');
 
+    // Offscreen <video> element that receives the live webcam stream
     const video = document.createElement('video');
     video.playsInline = true;
     video.muted = true;
     video.autoplay = true;
 
+    // MediaPipe Hands landmark indices for the 5 fingertips
     const FINGERTIP_LABELS = {
       4: 'Thumb',
       8: 'Index',
@@ -93,6 +98,13 @@
     let smoothedCorners = null;
     let lastFrameTime = performance.now();
 
+    // Bottom HUD state (gesture readout and live FPS counter)
+    let lastGesture = 'NONE';
+    let lastGestureTime = -Infinity;
+    let fpsFrames = 0;
+    let fpsLastSampleTime = performance.now();
+    let currentFps = 0;
+
     const SWIPE_COLORS = ['#4ade80', '#ff6ec7', '#fde047'];
     const SWIPE_WINDOW_MS = 400;
     const SWIPE_RANGE_THRESHOLD = 0.09;
@@ -105,6 +117,9 @@
     let swipeColorIndex = 0;
     let lastGlobalSwipeTime = -Infinity;
     let lastDetectorFired = 'none';
+    // =========================================================================
+    // 2. Web Audio API Sound Effects (public/huss.mp3 or Synthesized Whoosh)
+    // =========================================================================
     let audioCtx = null;
     let isMuted = false;
     let hussAudioBuffer = null;
@@ -302,6 +317,9 @@
       activeAudioSources.push(osc);
     }
 
+    // =========================================================================
+    // 3. Video-Motion Swipe Detector (64x36 Offscreen Canvas)
+    // =========================================================================
     const MOTION_WIDTH = 64;
     const MOTION_HEIGHT = 36;
     const MOTION_BRIGHTNESS_THRESHOLD = 30;
@@ -321,6 +339,9 @@
     let lastMotionAmount = 0;
     let lastMotionDx = 0;
 
+    // =========================================================================
+    // 4. MediaPipe Hands Setup (CDN)
+    // =========================================================================
     const currentModelComplexity = 0;
 
     const hands = new Hands({
@@ -334,6 +355,7 @@
       minTrackingConfidence: 0.3
     });
 
+    // Called each time MediaPipe finishes analyzing a video frame
     hands.onResults((results) => {
       latestLandmarks = results.multiHandLandmarks || [];
       detectSwipes(performance.now());
@@ -453,6 +475,8 @@
       if (Math.abs(dx) > MOTION_DX_THRESHOLD && Math.abs(dx) > Math.abs(dy)) {
         lastGlobalSwipeTime = now;
         lastDetectorFired = 'motion';
+        lastGesture = dx < 0 ? 'SWIPE LEFT' : 'SWIPE RIGHT';
+        lastGestureTime = now;
         motionHistory.length = 0;
 
         let spawnX = centroidX;
@@ -474,6 +498,9 @@
       }
     }
 
+    // =========================================================================
+    // 5. Landmark-Based Swipe Detector (Position Range, Tilt Angle, Reappearance)
+    // =========================================================================
     function detectSwipes(now) {
       for (let i = 0; i < latestLandmarks.length; i++) {
         const lms = latestLandmarks[i];
@@ -582,6 +609,11 @@
           state.lastSwipeTime = now;
           lastGlobalSwipeTime = now;
           lastDetectorFired = 'landmark';
+          const dirDx = state.history.length >= 2
+            ? state.history[state.history.length - 1].x - state.history[0].x
+            : state.lastDx;
+          lastGesture = dirDx < 0 ? 'SWIPE LEFT' : 'SWIPE RIGHT';
+          lastGestureTime = now;
           spawnFloatingWord(trackX, trackY, now);
         }
       }
@@ -599,50 +631,39 @@
       }
     }
 
-    function drawSwipeDebug() {
+    // =========================================================================
+    // 6. Bottom HUD Overlay (Hand Count, Last Gesture, Live FPS)
+    // =========================================================================
+    function drawBottomHud(cw, ch, now) {
       const dpr = window.devicePixelRatio || 1;
-      const padding = 16 * dpr;
-      const lineHeight = 22 * dpr;
-      const lines = latestLandmarks.length
-        ? latestLandmarks.map((_, i) => {
-            const state = handSwipeState.get(i);
-            const dx = state?.lastDx ?? 0;
-            const dAngle = state?.lastAngleChange ?? 0;
-            const samples = state?.history.length ?? 0;
-            const sign = dx >= 0 ? '+' : '';
-            const angleSign = dAngle >= 0 ? '+' : '';
-            return `Hand ${i} dx: ${sign}${dx.toFixed(3)} | dAngle: ${angleSign}${dAngle.toFixed(1)}° (${samples} samples)`;
-          })
-        : ['No hands detected'];
+      const gestureDisplay =
+        latestLandmarks.length >= 2 && now - lastGestureTime > 1200
+          ? 'FRAME ACTIVE'
+          : lastGesture;
 
-      const motionSign = lastMotionDx >= 0 ? '+' : '';
-      lines.push(
-        `Motion: ${(lastMotionAmount * 100).toFixed(1)}% | dx: ${motionSign}${lastMotionDx.toFixed(3)} | last: ${lastDetectorFired}`
-      );
-      lines.push(
-        `AudioContext: ${audioCtx ? audioCtx.state : 'suspended'}${isMuted ? ' (muted)' : ''}`
-      );
-      const camRes = video.videoWidth > 0 ? `${video.videoWidth}x${video.videoHeight}` : 'initializing';
-      lines.push(
-        `Model: ${currentModelComplexity} | Cam: ${camRes} | Hands: ${latestLandmarks.length}`
-      );
+      const text = `HANDS: ${latestLandmarks.length}  |  GESTURE: ${gestureDisplay}  |  FPS: ${currentFps}`;
 
       ctx.save();
-      ctx.font = `600 ${Math.round(14 * dpr)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'top';
-      ctx.lineJoin = 'round';
-      ctx.lineWidth = 3.5 * dpr;
+      ctx.font = `600 ${Math.round(13 * dpr)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+      const textWidth = ctx.measureText(text).width;
+      const padX = 18 * dpr;
+      const boxW = textWidth + padX * 2;
+      const boxH = 36 * dpr;
+      const boxX = (cw - boxW) / 2;
+      const boxY = ch - boxH - 20 * dpr;
 
-      lines.forEach((text, i) => {
-        const x = padding;
-        const y = padding + i * lineHeight;
-        ctx.strokeStyle = 'rgba(0, 0, 0, 0.8)';
-        ctx.strokeText(text, x, y);
-        ctx.fillStyle = '#ffffff';
-        ctx.fillText(text, x, y);
-      });
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.75)';
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.18)';
+      ctx.lineWidth = 1 * dpr;
+      ctx.beginPath();
+      ctx.roundRect(boxX, boxY, boxW, boxH, 10 * dpr);
+      ctx.fill();
+      ctx.stroke();
 
+      ctx.fillStyle = '#f8fafc';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(text, cw / 2, boxY + boxH / 2);
       ctx.restore();
     }
 
@@ -723,12 +744,16 @@
       );
     }
 
+    // =========================================================================
+    // 7. Frosted Glass Quadrilateral Between Both Hands
+    // =========================================================================
     function updateAndDrawGlassQuad(cw, ch, drawX, drawY, drawW, drawH, dt) {
       if (latestLandmarks.length < 2) {
         smoothedCorners = null;
         return;
       }
 
+      // Mirror x with (1 - lm.x) so landmarks line up with the flipped webcam feed
       const toCanvasPoint = (lm) => ({
         x: drawX + (1 - lm.x) * drawW,
         y: drawY + lm.y * drawH
@@ -827,9 +852,21 @@
       ctx.restore();
     }
 
+    // =========================================================================
+    // 8. Main 60fps Render Loop & Landmark Drawing
+    // =========================================================================
     function render(now = performance.now()) {
       const dt = Math.min(0.05, Math.max(0.001, (now - lastFrameTime) / 1000));
       lastFrameTime = now;
+
+      // Update live FPS counter roughly every 500ms
+      fpsFrames++;
+      const fpsElapsed = now - fpsLastSampleTime;
+      if (fpsElapsed >= 500) {
+        currentFps = Math.round((fpsFrames * 1000) / fpsElapsed);
+        fpsFrames = 0;
+        fpsLastSampleTime = now;
+      }
 
       if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && video.videoWidth > 0) {
         const cw = canvas.width;
@@ -837,12 +874,14 @@
         const vw = video.videoWidth;
         const vh = video.videoHeight;
 
+        // Cover-fit scaling so the webcam fills the fullscreen canvas without stretching
         const scale = Math.max(cw / vw, ch / vh);
         const drawW = vw * scale;
         const drawH = vh * scale;
         const drawX = (cw - drawW) / 2;
         const drawY = (ch - drawH) / 2;
 
+        // Draw mirrored webcam feed
         ctx.save();
         ctx.translate(cw, 0);
         ctx.scale(-1, 1);
@@ -853,8 +892,9 @@
         updateAndDrawGlassQuad(cw, ch, drawX, drawY, drawW, drawH, dt);
         drawHandLandmarks(drawX, drawY, drawW, drawH);
         drawFloatingWords(drawX, drawY, drawW, drawH, now);
-        drawSwipeDebug();
+        drawBottomHud(cw, ch, now);
 
+        // Send new video frames to MediaPipe without blocking the render loop
         if (!isProcessing && video.currentTime !== lastVideoTime) {
           isProcessing = true;
           lastVideoTime = video.currentTime;
@@ -909,6 +949,9 @@
       ctx.restore();
     }
 
+    // =========================================================================
+    // 9. Camera Initialization (Permissions & Stream Startup)
+    // =========================================================================
     async function initCamera() {
       if (!navigator.mediaDevices?.getUserMedia) {
         drawError('Camera API is not supported in this browser.');

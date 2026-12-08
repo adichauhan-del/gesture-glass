@@ -321,13 +321,15 @@
     let lastMotionAmount = 0;
     let lastMotionDx = 0;
 
+    const currentModelComplexity = 0;
+
     const hands = new Hands({
       locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
     });
 
     hands.setOptions({
       maxNumHands: 2,
-      modelComplexity: 1,
+      modelComplexity: currentModelComplexity,
       minDetectionConfidence: 0.3,
       minTrackingConfidence: 0.3
     });
@@ -619,6 +621,10 @@
       );
       lines.push(
         `AudioContext: ${audioCtx ? audioCtx.state : 'suspended'}${isMuted ? ' (muted)' : ''}`
+      );
+      const camRes = video.videoWidth > 0 ? `${video.videoWidth}x${video.videoHeight}` : 'initializing';
+      lines.push(
+        `Model: ${currentModelComplexity} | Cam: ${camRes} | Hands: ${latestLandmarks.length}`
       );
 
       ctx.save();

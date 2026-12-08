@@ -199,6 +199,33 @@
 
     window.addEventListener('pointerdown', getAudioContext, { passive: true });
 
+    let activeAudioSources = [];
+    let activeMasterGain = null;
+
+    function stopPreviousPlayback() {
+      for (const node of activeAudioSources) {
+        try {
+          node.stop();
+        } catch {
+          // Already stopped
+        }
+        try {
+          node.disconnect();
+        } catch {
+          // Already disconnected
+        }
+      }
+      activeAudioSources = [];
+      if (activeMasterGain) {
+        try {
+          activeMasterGain.disconnect();
+        } catch {
+          // Already disconnected
+        }
+        activeMasterGain = null;
+      }
+    }
+
     function playWhooshSound() {
       const ctxAudio = getAudioContext();
       const stateLabel = ctxAudio ? ctxAudio.state : 'uninitialized';
@@ -206,16 +233,20 @@
 
       if (!ctxAudio || ctxAudio.state !== 'running' || isMuted) return;
 
+      stopPreviousPlayback();
+
       const now = ctxAudio.currentTime;
       const masterGain = ctxAudio.createGain();
       masterGain.gain.setValueAtTime(0.8, now);
       masterGain.connect(ctxAudio.destination);
+      activeMasterGain = masterGain;
 
       if (hussAudioBuffer) {
         const src = ctxAudio.createBufferSource();
         src.buffer = hussAudioBuffer;
         src.connect(masterGain);
         src.start(now);
+        activeAudioSources.push(src);
         return;
       }
 
@@ -250,6 +281,7 @@
 
       noise.start(now);
       noise.stop(now + duration);
+      activeAudioSources.push(noise);
 
       // Low thump layer
       const osc = ctxAudio.createOscillator();
@@ -267,6 +299,7 @@
 
       osc.start(now);
       osc.stop(now + 0.26);
+      activeAudioSources.push(osc);
     }
 
     const MOTION_WIDTH = 64;

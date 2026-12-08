@@ -53,9 +53,10 @@
     let lastFrameTime = performance.now();
 
     const SWIPE_COLORS = ['#4ade80', '#ff6ec7', '#fde047'];
-    const SWIPE_WINDOW_MS = 300;
-    const SWIPE_DX_THRESHOLD = 0.12;
+    const SWIPE_WINDOW_MS = 400;
+    const SWIPE_RANGE_THRESHOLD = 0.09;
     const SWIPE_COOLDOWN_MS = 600;
+    const SWIPE_DISAPPEAR_GRACE_MS = 300;
     const SWIPE_DURATION_MS = 1000;
     const handSwipeState = new Map();
     const floatingWords = [];
@@ -68,8 +69,8 @@
     hands.setOptions({
       maxNumHands: 2,
       modelComplexity: 1,
-      minDetectionConfidence: 0.5,
-      minTrackingConfidence: 0.5
+      minDetectionConfidence: 0.4,
+      minTrackingConfidence: 0.4
     });
 
     hands.onResults((results) => {
@@ -77,58 +78,102 @@
       detectSwipes(performance.now());
     });
 
+    function spawnFloatingWord(normX, normY, now) {
+      const color = SWIPE_COLORS[swipeColorIndex];
+      swipeColorIndex = (swipeColorIndex + 1) % SWIPE_COLORS.length;
+
+      floatingWords.push({
+        normX,
+        normY,
+        createdAt: now,
+        color
+      });
+    }
+
     function detectSwipes(now) {
       for (let i = 0; i < latestLandmarks.length; i++) {
         const lms = latestLandmarks[i];
         let state = handSwipeState.get(i);
         if (!state) {
-          state = { history: [], lastSwipeTime: -Infinity, lastDx: 0 };
+          state = {
+            history: [],
+            lastSwipeTime: -Infinity,
+            lastSeenTime: -Infinity,
+            lastSeenX: null,
+            wasMissing: false,
+            lastDx: 0
+          };
           handSwipeState.set(i, state);
         }
 
         const palm = lms[9];
         const mirroredX = 1 - palm.x;
+
+        const reappearedWithinGrace =
+          state.wasMissing &&
+          state.lastSeenX !== null &&
+          now - state.lastSeenTime <= SWIPE_DISAPPEAR_GRACE_MS;
+        const onOppositeSide =
+          reappearedWithinGrace &&
+          ((state.lastSeenX < 0.5 && mirroredX > 0.5) ||
+            (state.lastSeenX > 0.5 && mirroredX < 0.5));
+
+        state.wasMissing = false;
+        state.lastSeenTime = now;
+        state.lastSeenX = mirroredX;
+
         state.history.push({ x: mirroredX, y: palm.y, time: now });
 
         while (state.history.length > 0 && now - state.history[0].time > SWIPE_WINDOW_MS) {
           state.history.shift();
         }
 
-        if (state.history.length < 2) {
-          state.lastDx = 0;
-          continue;
-        }
+        let rangeSwipe = false;
+        if (state.history.length >= 2) {
+          let minX = Infinity;
+          let maxX = -Infinity;
+          let minY = Infinity;
+          let maxY = -Infinity;
 
-        const oldest = state.history[0];
-        const newest = state.history[state.history.length - 1];
-        const dx = newest.x - oldest.x;
-        const dy = newest.y - oldest.y;
-        state.lastDx = dx;
+          for (const sample of state.history) {
+            if (sample.x < minX) minX = sample.x;
+            if (sample.x > maxX) maxX = sample.x;
+            if (sample.y < minY) minY = sample.y;
+            if (sample.y > maxY) maxY = sample.y;
+          }
+
+          const rangeX = maxX - minX;
+          const rangeY = maxY - minY;
+          const first = state.history[0];
+          const last = state.history[state.history.length - 1];
+          const dir = last.x >= first.x ? 1 : -1;
+          state.lastDx = rangeX * dir;
+
+          if (rangeX > SWIPE_RANGE_THRESHOLD && rangeX >= rangeY * 1.3) {
+            rangeSwipe = true;
+          }
+        } else {
+          state.lastDx = 0;
+        }
 
         if (now - state.lastSwipeTime < SWIPE_COOLDOWN_MS) {
           continue;
         }
 
-        if (Math.abs(dx) > SWIPE_DX_THRESHOLD && Math.abs(dx) > Math.abs(dy)) {
+        if (rangeSwipe || onOppositeSide) {
           state.lastSwipeTime = now;
-          state.history.length = 0;
-
-          const color = SWIPE_COLORS[swipeColorIndex];
-          swipeColorIndex = (swipeColorIndex + 1) % SWIPE_COLORS.length;
-
-          floatingWords.push({
-            normX: mirroredX,
-            normY: palm.y,
-            createdAt: now,
-            color
-          });
+          spawnFloatingWord(mirroredX, palm.y, now);
         }
       }
 
       for (const [index, state] of handSwipeState.entries()) {
-        if (index >= latestLandmarks.length && now - state.lastSwipeTime > SWIPE_COOLDOWN_MS) {
-          state.history.length = 0;
-          state.lastDx = 0;
+        if (index >= latestLandmarks.length) {
+          state.wasMissing = true;
+          if (now - state.lastSeenTime >= SWIPE_DISAPPEAR_GRACE_MS) {
+            state.history.length = 0;
+            state.lastDx = 0;
+            state.lastSeenX = null;
+          }
         }
       }
     }
@@ -139,9 +184,11 @@
       const lineHeight = 22 * dpr;
       const lines = latestLandmarks.length
         ? latestLandmarks.map((_, i) => {
-            const dx = handSwipeState.get(i)?.lastDx ?? 0;
+            const state = handSwipeState.get(i);
+            const dx = state?.lastDx ?? 0;
+            const samples = state?.history.length ?? 0;
             const sign = dx >= 0 ? '+' : '';
-            return `Hand ${i} dx: ${sign}${dx.toFixed(3)}`;
+            return `Hand ${i} dx: ${sign}${dx.toFixed(3)} (${samples} samples)`;
           })
         : ['No hands detected'];
 

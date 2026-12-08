@@ -49,6 +49,8 @@
     let latestLandmarks = [];
     let isProcessing = false;
     let lastVideoTime = -1;
+    let smoothedCorners = null;
+    let lastFrameTime = performance.now();
 
     const hands = new Hands({
       locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
@@ -84,7 +86,132 @@
       ctx.fillText(message, canvas.width / 2, canvas.height / 2);
     }
 
-    function render() {
+    function lerp(a, b, t) {
+      return a + (b - a) * t;
+    }
+
+    function getOrderedQuadPoints(corners) {
+      const pts = [
+        corners.leftThumb,
+        corners.leftIndex,
+        corners.rightIndex,
+        corners.rightThumb
+      ];
+      const cx = (pts[0].x + pts[1].x + pts[2].x + pts[3].x) / 4;
+      const cy = (pts[0].y + pts[1].y + pts[2].y + pts[3].y) / 4;
+      return pts.slice().sort(
+        (a, b) => Math.atan2(a.y - cy, a.x - cx) - Math.atan2(b.y - cy, b.x - cx)
+      );
+    }
+
+    function updateAndDrawGlassQuad(cw, ch, drawX, drawY, drawW, drawH, dt) {
+      if (latestLandmarks.length < 2) {
+        smoothedCorners = null;
+        return;
+      }
+
+      const toCanvasPoint = (lm) => ({
+        x: drawX + (1 - lm.x) * drawW,
+        y: drawY + lm.y * drawH
+      });
+
+      const handsPoints = latestLandmarks.slice(0, 2).map((lms) => {
+        const thumb = toCanvasPoint(lms[4]);
+        const index = toCanvasPoint(lms[8]);
+        return {
+          thumb,
+          index,
+          centerX: (thumb.x + index.x) / 2
+        };
+      });
+
+      handsPoints.sort((a, b) => a.centerX - b.centerX);
+      const [leftHand, rightHand] = handsPoints;
+
+      const target = {
+        leftThumb: leftHand.thumb,
+        leftIndex: leftHand.index,
+        rightIndex: rightHand.index,
+        rightThumb: rightHand.thumb
+      };
+
+      if (!smoothedCorners) {
+        smoothedCorners = {
+          leftThumb: { ...target.leftThumb },
+          leftIndex: { ...target.leftIndex },
+          rightIndex: { ...target.rightIndex },
+          rightThumb: { ...target.rightThumb }
+        };
+      } else {
+        const t = 1 - Math.exp(-14 * dt);
+        for (const key of ['leftThumb', 'leftIndex', 'rightIndex', 'rightThumb']) {
+          smoothedCorners[key].x = lerp(smoothedCorners[key].x, target[key].x, t);
+          smoothedCorners[key].y = lerp(smoothedCorners[key].y, target[key].y, t);
+        }
+      }
+
+      const quad = getOrderedQuadPoints(smoothedCorners);
+      const dpr = window.devicePixelRatio || 1;
+
+      const traceQuad = () => {
+        ctx.beginPath();
+        ctx.moveTo(quad[0].x, quad[0].y);
+        for (let i = 1; i < quad.length; i++) {
+          ctx.lineTo(quad[i].x, quad[i].y);
+        }
+        ctx.closePath();
+      };
+
+      // Frosted blur of the mirrored video behind the quadrilateral
+      ctx.save();
+      traceQuad();
+      ctx.clip();
+      ctx.filter = `blur(${Math.round(12 * dpr)}px)`;
+      ctx.translate(cw, 0);
+      ctx.scale(-1, 1);
+      ctx.drawImage(video, drawX, drawY, drawW, drawH);
+      ctx.restore();
+
+      // Soft pink-to-blue translucent fill + glowing border
+      const xs = quad.map((p) => p.x);
+      const ys = quad.map((p) => p.y);
+      const minX = Math.min(...xs);
+      const minY = Math.min(...ys);
+      const maxX = Math.max(...xs);
+      const maxY = Math.max(...ys);
+
+      const fillGrad = ctx.createLinearGradient(minX, minY, maxX, maxY);
+      fillGrad.addColorStop(0, 'rgba(255, 110, 199, 0.22)');
+      fillGrad.addColorStop(0.5, 'rgba(180, 140, 255, 0.16)');
+      fillGrad.addColorStop(1, 'rgba(86, 204, 242, 0.22)');
+
+      const borderGrad = ctx.createLinearGradient(minX, minY, maxX, maxY);
+      borderGrad.addColorStop(0, 'rgba(255, 140, 216, 0.85)');
+      borderGrad.addColorStop(1, 'rgba(112, 214, 255, 0.85)');
+
+      ctx.save();
+      traceQuad();
+      ctx.fillStyle = fillGrad;
+      ctx.fill();
+
+      ctx.lineJoin = 'round';
+      ctx.shadowColor = 'rgba(175, 205, 255, 0.85)';
+      ctx.shadowBlur = 16 * dpr;
+      ctx.lineWidth = 2.2 * dpr;
+      ctx.strokeStyle = borderGrad;
+      ctx.stroke();
+
+      ctx.shadowBlur = 0;
+      ctx.lineWidth = 1 * dpr;
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function render(now = performance.now()) {
+      const dt = Math.min(0.05, Math.max(0.001, (now - lastFrameTime) / 1000));
+      lastFrameTime = now;
+
       if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && video.videoWidth > 0) {
         const cw = canvas.width;
         const ch = canvas.height;
@@ -103,6 +230,7 @@
         ctx.drawImage(video, drawX, drawY, drawW, drawH);
         ctx.restore();
 
+        updateAndDrawGlassQuad(cw, ch, drawX, drawY, drawW, drawH, dt);
         drawHandLandmarks(drawX, drawY, drawW, drawH);
 
         if (!isProcessing && video.currentTime !== lastVideoTime) {
